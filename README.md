@@ -72,7 +72,7 @@ PDG 是超星电子书格式，每页一个 `.pdg` 文件。文件头以格式�
 
 CCITT G4 位流由内嵌 WASM 引擎 (`pdg-decoder.wasm`) 解码为标准 TIFF。
 
-详细逆向分析见 [docs/逆向分析报告.md](docs/逆向分析报告.md)。
+详细逆向分析见 [docs/analysis-report.md](docs/analysis-report.md)。
 
 ## 文件
 
