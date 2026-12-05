@@ -15,14 +15,21 @@ PDG to PDF Converter (超星 PDG 格式转 PDF 工具)
   7. 自动修复极小占位页（如 1x1 像素）及超大尺寸页面，避免触发 PDF 规范尺寸限制
   8. 支持批量目录扫描转换 (-b)、递归扫描 (-r)、断点续转 (-s) 与多线程并发加速 (-w)
   9. 内置超大常用电子书解压密码库（近 700 条密码自动匹配尝试）
+ 10. 格式侦察扫描 (--scan): 扫描目录/通配符/压缩包内所有 PDG,
+     报告每个文件的格式与可解性, 找出需要继续逆向的文件
 
 使用方法:
   python pdg2pdf.py <input_paths...> [-o output_path] [-b] [-r] [-s] [-w workers] [--dpi 200]
+  python pdg2pdf.py --scan <paths...>          # 格式侦察: 找出不支持的 PDG 格式
 """
 
 import os
 import sys
 import glob
+import struct
+import hashlib
+import subprocess
+import tempfile
 
 # 自动定位并优先加载同目录下的 .venv / venv 虚拟环境依赖库
 # 避免用户在未执行 'source .venv/bin/activate' 时因缺失 wasmtime/img2pdf/pikepdf 报错
@@ -63,7 +70,7 @@ except ImportError:
     HAS_PYZIPPER = False
 
 # 支持的图书页面文件格式（PDG 格式及常见导出的标准图像格式）
-VALID_PAGE_EXTS = ('.pdg', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp')
+VALID_PAGE_EXTS = ('.pdg', '.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.webp', '.djvu')
 
 # 256 字节位反转查表（C 层一次性完成反色）
 _INV_TABLE = bytes(range(255, -1, -1))
@@ -907,8 +914,135 @@ class PdgDecoderSession:
                 self.pdg_free(self.store, bitmap_ptr)
 
 
+# ============================================================================
+# 04H/05H 载荷解密 (逆向自 Pdg2Pic.exe: FUN_005c6568 XTEA 变体 + FUN_005f66fc MD5 密钥派生)
+# 密钥 = MD5(文件[0x40:0x70] 48字节密钥材料), 按格式字节 XOR 固定密钥后做 XTEA 解密
+# ============================================================================
+PDG_XOR_KEYS = {
+    0x03: b"SUPERSTA",            # s_SUPERSTAR4PDG2_0_011e3a28 前8字节
+    0x04: b"hjop239-liwrsdko",     # DAT_011e3a08 (16字节)
+    0x05: b"e#fgF%3*",            # DAT_011e3a1c (8字节)
+}
+PDG_SUM_INIT = 0xE3779B90
+PDG_DELTA = 0x61C88647
+PDG_MASK = 0xFFFFFFFF
+
+
+def _xtea_decrypt(data: bytes, key: bytes) -> bytes:
+    """XTEA 变体: 16字节块, 16轮, ECB (逆向自 FUN_005c6568)"""
+    a, b, c, d = struct.unpack("<4I", key)
+    out = bytearray(data)
+    n = len(out) & 0xFFFFFFF0
+    for off in range(0, n, 16):
+        v0, v1, v2, v3 = struct.unpack_from("<4I", out, off)
+        s = PDG_SUM_INIT
+        for _ in range(16):
+            v3 = (v3 - ((((v0 << 4) + c) & PDG_MASK) ^ ((s + v0) & PDG_MASK)
+                    ^ (((v0 >> 5) + b) & PDG_MASK))) & PDG_MASK
+            v2 = (v2 - ((((v3 << 4) + a) & PDG_MASK) ^ ((s + v3) & PDG_MASK)
+                    ^ (((v3 >> 5) + d) & PDG_MASK))) & PDG_MASK
+            v1 = (v1 - ((((v2 << 4) + c) & PDG_MASK) ^ ((s + v2) & PDG_MASK)
+                    ^ (((v2 >> 5) + d) & PDG_MASK))) & PDG_MASK
+            tmp = (s + v1) & PDG_MASK
+            s = (s + PDG_DELTA) & PDG_MASK
+            v0 = (v0 - ((((v1 << 4) + a) & PDG_MASK) ^ tmp
+                    ^ (((v1 >> 5) + b) & PDG_MASK))) & PDG_MASK
+        struct.pack_into("<4I", out, off, v0, v1, v2, v3)
+    return bytes(out)
+
+
+def pdg_decrypt_payload(raw: bytes):
+    """解密 02H-05H PDG 数据区 — 返回 (payload, fmt)
+    逆向自 Pdg2Pic.exe FUN_005c5ab4 内联路径与 FUN_005c6568:
+    - 材料 = file[0x40:0x70] (48字节), 密钥 = MD5(材料)
+    - 02H: 无后 XOR
+    - 03H: key[0:8] ^= "SUPERSTA"
+    - 04H: key[0:8] ^= [53,53,52,45,41,44,45,52] (内联路径, 无预 XOR)
+    - 05H: key[0:8] ^= "e#fgF%3*"
+    """
+    fmt = raw[0x0F]
+    data_off, data_len = struct.unpack_from("<II", raw, 0x18)
+    key = hashlib.md5(raw[0x40:0x70]).digest()
+    if fmt in (0x64, 0x65, 0x66, 0x67, 0x68):
+        # 6xH: mode > 5 → FUN_005c6568 XTEA 路径, XOR "SUPERSTA"
+        key = bytes(key[i] ^ b"SUPERSTA"[i] for i in range(8)) + key[8:]
+    elif fmt == 0x04:
+        masks = [0x53, 0x53, 0x52, 0x45, 0x41, 0x44, 0x45, 0x52]
+        key = bytes(key[i] ^ masks[i] for i in range(8)) + key[8:]
+    elif fmt == 0x05:
+        key = bytes(key[i] ^ b"e#fgF%3*"[i] for i in range(8)) + key[8:]
+    elif fmt == 0x01:
+        # 01H: 简单 XOR "3.141592" (FUN_005c6568 mode 1, DAT_00f2ca10)
+        xor_key = b"3.141592"
+        body = bytes(raw[data_off + i] ^ xor_key[i % 8] for i in range(data_len))
+        return body, fmt
+    payload = _xtea_decrypt(raw[data_off:data_off + data_len], key)
+    return payload, fmt
+
+
+def djvu_decode_bytes(djvu_bytes: bytes) -> bytes:
+    """DjVu 容器 → TIFF (调用 ddjvu, 需 djvulibre)"""
+    exe = subprocess.run(["which", "ddjvu"], capture_output=True, text=True)
+    if exe.returncode != 0:
+        raise RuntimeError("05H DjVu 解码需要 ddjvu (pacman -S djvulibre)")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "p.djvu")
+        dst = os.path.join(td, "p.tiff")
+        with open(src, "wb") as f:
+            f.write(djvu_bytes)
+        r = subprocess.run(["ddjvu", "-format=tiff", src, dst],
+                           capture_output=True, timeout=120,
+                           env={**os.environ, 'TMPDIR': '/mnt/home/public/bin/.cache/tmp'})
+        if r.returncode != 0 or not os.path.exists(dst):
+            raise RuntimeError(f"ddjvu 失败: {r.stderr.decode(errors='ignore')[:200]}")
+        with open(dst, "rb") as f:
+            return f.read()
+
+
 def parse_pdg_bytes(raw_bytes: bytes) -> bytes:
     """将单个 PDG 字节流解码为标准 TIFF/PNG/JPEG 字节流"""
+    # 大图版: .pdg 扩展名的标准 JPEG/PNG 图像 (无 HH 魔数) — 直通
+    if not raw_bytes.startswith(b"HH"):
+        if raw_bytes[:2] == b"\xff\xd8" or raw_bytes[:4] == b"\x89PNG":
+            return raw_bytes
+        if raw_bytes[:4] in (b"II*\x00", b"MM\x00*"):
+            return raw_bytes
+    # 04H (JPG) / 05H (DjVu): XTEA 解密后为标准图像, 无需 WASM
+    if len(raw_bytes) >= 0x90 and raw_bytes[:2] == b"HH":
+        fmt = raw_bytes[0x0F]
+        if fmt in (0x04, 0x05) or fmt in (0x64, 0x65, 0x66, 0x67, 0x68):
+            payload, _ = pdg_decrypt_payload(raw_bytes)
+            if fmt == 0x04:
+                if payload[:2] != b"\xff\xd8":
+                    raise ValueError(f"04H 解密结果非 JPG: {payload[:8].hex()}")
+                return payload
+            if fmt == 0x05:
+                if payload[:4] != b"AT&T" and payload[:4] != b"DJVM":
+                    raise ValueError(f"05H 解密结果非 DjVu: {payload[:8].hex()}")
+                return djvu_decode_bytes(payload)
+            # 6xH: XTEA 解密后可能是 CCITT/JPEG/DjVu
+            if payload[:2] == b"\xff\xd8":
+                return payload
+            if payload[:4] in (b"AT&T", b"DJVM"):
+                return djvu_decode_bytes(payload)
+            # CCITT: 用解密后的 payload 替换 body, 改格式字节交 WASM
+            patched = bytearray(raw_bytes)
+            patched[0x0F] = 0x00
+            data_off = struct.unpack_from("<I", patched, 0x18)[0]
+            patched[data_off:data_off + len(payload)] = payload
+            session = PdgDecoderSession()
+            return session.decode_to_standard_tiff(bytes(patched))
+        # 01H: XOR "3.141592" → 明文图像, 无需 WASM
+        if fmt == 0x01:
+            payload, _ = pdg_decrypt_payload(raw_bytes)
+            return payload
+        # 06H-0FH, 10H, 11H-28H, 29H-FFH (除6xH): 载荷为明文 CCITT G4 位流
+        if fmt in range(0x06, 0x10) or fmt in range(0x11, 0x29) or \
+           fmt in range(0x29, 0x60) or fmt in range(0x70, 0x100) or fmt == 0x10:
+            patched = bytearray(raw_bytes)
+            patched[0x0F] = 0x00
+            session = PdgDecoderSession()
+            return session.decode_to_standard_tiff(bytes(patched))
     session = PdgDecoderSession()
     return session.decode_to_standard_tiff(raw_bytes)
 
@@ -1282,12 +1416,46 @@ class PdgConverter:
 
         return pdg_items
 
+    def _convert_djvu_file(self, djvu_path: str) -> str:
+        """DjVu 文件 (单页或多页) → PDF, 使用 ddjvu 直接转换"""
+        import subprocess
+        exe = subprocess.run(["which", "ddjvu"], capture_output=True, text=True)
+        if exe.returncode != 0:
+            raise RuntimeError("DjVu 转换需要 ddjvu (pacman -S djvulibre)")
+
+        if self.output_path is None:
+            base = os.path.splitext(djvu_path)[0]
+            self.output_path = base + ".pdf"
+        # 确保输出路径以 .pdf 结尾
+        if not self.output_path.lower().endswith('.pdf'):
+            self.output_path += '.pdf'
+
+        self._log(f"⚡ ddjvu 转换: {os.path.basename(djvu_path)} → {self.output_path}")
+        # 用 /mnt/home 作临时目录 (根盘空间不足时 ddjvu 大书会 Write error)
+        env = os.environ.copy()
+        env['TMPDIR'] = '/mnt/home/public/bin/.cache/tmp'
+        r = subprocess.run(
+            ["ddjvu", "-format=pdf", "-quality=100", djvu_path, self.output_path],
+            capture_output=True, timeout=600, env=env,
+        )
+        if r.returncode != 0 or not os.path.exists(self.output_path):
+            raise RuntimeError(f"ddjvu 失败: {r.stderr.decode(errors='ignore')[:300]}")
+
+        size = os.path.getsize(self.output_path)
+        self._log(f"🎉 DjVu 转换完成: {self.output_path} ({size / 1024 / 1024:.2f} MB)")
+        return self.output_path
+
     def convert(self) -> str:
         """执行完整转换流程"""
         if not os.path.exists(self.input_path):
             raise FileNotFoundError(f"输入路径不存在: {self.input_path}")
 
         self._log(f"📖 正在扫描输入源: {self.input_path}")
+
+        # DjVu 直接输入: 单文件或多页 DjVu → ddjvu 直接转 PDF
+        if self.input_path.lower().endswith('.djvu'):
+            self._log(f"📄 检测到 DjVu 文件, 使用 ddjvu 直接转换...")
+            return self._convert_djvu_file(self.input_path)
 
         if zipfile.is_zipfile(self.input_path):
             raw_entries = self._collect_from_zip()
@@ -1301,6 +1469,48 @@ class PdgConverter:
 
         if not raw_entries:
             raise ValueError("未在输入路径中找到任何有效的书籍页面文件 (.pdg / .png / .jpg 等)")
+
+        # 检测压缩包/目录内的 DjVu 文件 → ddjvu 直接转 PDF
+        djvu_entries = [(n, d) for n, d in raw_entries if n.lower().endswith('.djvu')]
+        if djvu_entries and len(djvu_entries) == len(raw_entries):
+            # 全部是 DjVu: 逐个转换后合并
+            self._log(f"📄 检测到 {len(djvu_entries)} 个 DjVu 文件, 使用 ddjvu 转换...")
+            with tempfile.TemporaryDirectory() as td:
+                pdf_paths = []
+                for name, data in djvu_entries:
+                    dpath = os.path.join(td, name)
+                    with open(dpath, 'wb') as f:
+                        f.write(data)
+                    if self.output_path is None:
+                        self.output_path = os.path.join(td, "merged.pdf")
+                    pdf_path = os.path.join(td, name + ".pdf")
+                    env = os.environ.copy()
+                    env['TMPDIR'] = '/mnt/home/public/bin/.cache/tmp'
+                    r = subprocess.run(["ddjvu", "-format=pdf", "-quality=100", dpath, pdf_path],
+                                     capture_output=True, timeout=600, env=env)
+                    if r.returncode == 0 and os.path.exists(pdf_path):
+                        pdf_paths.append(pdf_path)
+                if not pdf_paths:
+                    raise RuntimeError("DjVu 转换失败")
+                # 合并所有 PDF
+                if self.output_path is None:
+                    base = os.path.splitext(self.input_path)[0]
+                    self.output_path = base + ".pdf"
+                if not self.output_path.lower().endswith('.pdf'):
+                    self.output_path += '.pdf'
+                merged = pikepdf.new()
+                for pp in pdf_paths:
+                    src = pikepdf.open(pp)
+                    merged.pages.extend(src.pages)
+                    src.close()
+                merged.save(self.output_path)
+                merged.close()
+                size = os.path.getsize(self.output_path)
+                self._log(f"🎉 转换完成: {self.output_path} ({size / 1024 / 1024:.2f} MB)")
+                return self.output_path
+        elif djvu_entries:
+            # 混合: 部分 DjVu + 部分 PDG/图像 — DjVu 用 ddjvu 转 TIFF, PDG 用 WASM
+            self._log(f"📄 混合输入: {len(djvu_entries)} 个 DjVu + {len(raw_entries) - len(djvu_entries)} 个其他格式")
 
         self._log(f"📦 发现 {len(raw_entries)} 个页面文件")
         if self.metadata:
@@ -1332,6 +1542,7 @@ class PdgConverter:
 
         # 逐页高精度解码为标准 CCITT G4 TIFF
         image_stream_list: List[bytes] = []
+        djvu_tmpdir = tempfile.mkdtemp() if any(p.filename.lower().endswith('.djvu') for p in parsed_pages) else None
         for p in tqdm(
             parsed_pages,
             desc="🖼️ 解码 PDG 并封装标准 TIFF",
@@ -1339,7 +1550,23 @@ class PdgConverter:
             disable=not self.show_progress,
         ):
             try:
-                tiff_bytes = session.decode_to_standard_tiff(p.data)
+                if p.filename.lower().endswith('.djvu') and djvu_tmpdir:
+                    # DjVu 页面: ddjvu 转 TIFF
+                    djvu_path = os.path.join(djvu_tmpdir, p.filename)
+                    with open(djvu_path, 'wb') as f:
+                        f.write(p.data)
+                    tiff_path = djvu_path + ".tiff"
+                    env = os.environ.copy()
+                    env['TMPDIR'] = '/mnt/home/public/bin/.cache/tmp'
+                    r = subprocess.run(["ddjvu", "-format=tiff", djvu_path, tiff_path],
+                                     capture_output=True, timeout=120, env=env)
+                    if r.returncode == 0 and os.path.exists(tiff_path):
+                        with open(tiff_path, 'rb') as f:
+                            tiff_bytes = f.read()
+                    else:
+                        raise RuntimeError(f"ddjvu 失败: {r.stderr.decode(errors='ignore')[:200]}")
+                else:
+                    tiff_bytes = parse_pdg_bytes(p.data)
                 image_stream_list.append(tiff_bytes)
             except Exception as e:
                 self._log(f"\n⚠️ 页面 {p.filename} 解码异常: {e}")
@@ -1347,6 +1574,11 @@ class PdgConverter:
                 buf = io.BytesIO()
                 img.save(buf, format='TIFF', compression='group4')
                 image_stream_list.append(buf.getvalue())
+
+        # 清理 DjVu 临时目录
+        if djvu_tmpdir:
+            import shutil
+            shutil.rmtree(djvu_tmpdir, ignore_errors=True)
 
         # 校验页面尺寸：统计正文/正常页尺寸，自动修复极小占位图 (如 1x1) 或读取异常页
         min_px = math.ceil(3.0 * self.dpi / 72.0) + 1
@@ -1514,6 +1746,7 @@ def _is_single_book_dir(dir_path: str) -> bool:
     检查目录下是否为解压后的单本图书目录。
     特征：包含 bookinfo.dat/bookinfo.txt，或包含标准书页命名的文件（如 000001/!00001/cov 等），
     或直接包含多个页面文件（>= 3 页）。
+    注意: .djvu 文件是独立电子书, 不算页面文件。
     """
     try:
         page_count = 0
@@ -1524,6 +1757,9 @@ def _is_single_book_dir(dir_path: str) -> bool:
                 name_lower = entry.name.lower()
                 if name_lower in ('bookinfo.dat', 'bookinfo.txt') or 'bookcontents' in name_lower:
                     return True
+                # .djvu 文件是独立电子书, 不计入页面
+                if name_lower.endswith('.djvu'):
+                    continue
                 if any(name_lower.endswith(ext) for ext in VALID_PAGE_EXTS):
                     stem = os.path.splitext(name_lower)[0]
                     # 超星标准前缀或 4 位以上纯数字正文页
@@ -1603,6 +1839,8 @@ def scan_book_targets(
                         for f in sorted(files):
                             if f.lower().endswith('.zip') and not f.startswith('.'):
                                 targets.append(os.path.join(root, f))
+                            elif f.lower().endswith('.djvu') and not f.startswith('.'):
+                                targets.append(os.path.join(root, f))
                         if _is_single_book_dir(root):
                             targets.append(root)
                 else:
@@ -1613,6 +1851,8 @@ def scan_book_targets(
                                 if entry.name.startswith('.'):
                                     continue
                                 if entry.is_file() and entry.name.lower().endswith('.zip'):
+                                    targets.append(entry.path)
+                                elif entry.is_file() and entry.name.lower().endswith('.djvu'):
                                     targets.append(entry.path)
                                 elif entry.is_dir() and _is_single_book_dir(entry.path):
                                     targets.append(entry.path)
@@ -1885,6 +2125,213 @@ def batch_convert(
 # CLI Command Line Interface
 # ============================================================================
 
+# ============================================================================
+# 格式侦察扫描 (找出需要继续逆向的 PDG 格式)
+# ============================================================================
+FMT_NAMES = {
+    0x00: "00H 未加密", 0x01: "01H XOR", 0x02: "02H CCITT-G4", 0x03: "03H CCITT-G4",
+    0x04: "04H JPG", 0x05: "05H DjVu", 0x06: "06H 明文", 0x10: "10H 明文",
+    0x11: "11H 明文", 0x28: "28H 明文",
+    0x64: "64H 机器绑定", 0x65: "65H 机器绑定", 0x66: "66H 机器绑定",
+    0x67: "67H 机器绑定", 0x68: "68H 机器绑定",
+    0xA0: "AxH 强加密", 0xAA: "AAH 强加密", 0xAB: "ABH 强加密", 0xAC: "ACH 强加密",
+    0xFF: "FFH 已破坏",
+}
+
+
+def classify_pdg(raw: bytes) -> dict:
+    """分类单个文件 — 返回 {fmt, name, status, detail}"""
+    # DjVu 文件直通
+    if raw[:4] in (b"AT&T", b"DJVM"):
+        return {"fmt": None, "name": "DjVu", "status": "OK",
+                "detail": "DjVu 直通"}
+    if len(raw) < 0x90 or raw[:2] != b"HH":
+        # 大图版: .pdg 扩展名的标准 JPEG/PNG 图像
+        if raw[:2] == b"\xff\xd8" or raw[:4] == b"\x89PNG":
+            return {"fmt": None, "name": "大图版JPG/PNG", "status": "OK",
+                    "detail": "标准图像直通"}
+        return {"fmt": None, "name": "非PDG", "status": "SKIP",
+                "detail": "缺少 HH 魔数"}
+    fmt = raw[0x0F]
+    name = FMT_NAMES.get(fmt, f"{fmt:#04X}H")
+    data_off, data_len = struct.unpack_from("<II", raw, 0x18)
+    if len(raw) < data_off + data_len:
+        return {"fmt": fmt, "name": name, "status": "FAIL",
+                "detail": f"文件截断 (需 {data_off+data_len}, 实际 {len(raw)})"}
+    try:
+        if fmt in (0x02, 0x03, 0x11, 0xAA, 0xAB) or \
+           fmt in range(0x06, 0x10) or fmt in range(0x11, 0x29) or \
+           fmt in range(0x29, 0x60) or fmt in range(0x70, 0x100) or fmt == 0x10:
+            # 02H/03H/11H/AAH/ABH/06H-0FH/10H/12H-28H/29H-5FH/70H-FFH:
+            # 载荷为原始 CCITT G4 位流 (无魔数), 交给 WASM 解码验证
+            try:
+                parse_pdg_bytes(raw)
+                return {"fmt": fmt, "name": name, "status": "OK", "detail": "CCITT (WASM 验证通过)"}
+            except Exception:
+                return {"fmt": fmt, "name": name, "status": "FAIL",
+                        "detail": "CCITT WASM 解码失败"}
+        if fmt == 0x01:
+            # 01H: XOR "3.141592" 后可能是 CCITT/JPEG
+            try:
+                parse_pdg_bytes(raw)
+                return {"fmt": fmt, "name": name, "status": "OK", "detail": "XOR解密+WASM"}
+            except Exception:
+                return {"fmt": fmt, "name": name, "status": "FAIL",
+                        "detail": "01H 解码失败"}
+        if fmt in (0x64, 0x65, 0x66, 0x67, 0x68):
+            # 6xH: XTEA(MD5(材料)^SUPERSTA) 解密后验证
+            try:
+                parse_pdg_bytes(raw)
+                return {"fmt": fmt, "name": name, "status": "OK",
+                        "detail": "6xH XTEA解密+WASM"}
+            except Exception:
+                return {"fmt": fmt, "name": name, "status": "FAIL",
+                        "detail": "6xH 解密失败"}
+        payload, _ = pdg_decrypt_payload(raw)
+        if fmt == 0x05 and payload[:4] in (b"AT&T", b"DJVM"):
+            w, h = struct.unpack_from("<HH", raw, 0x10)
+            return {"fmt": fmt, "name": name, "status": "OK",
+                    "detail": f"DjVu {w}x{h}"}
+        if fmt == 0x04 and payload[:2] == b"\xff\xd8":
+            return {"fmt": fmt, "name": name, "status": "OK", "detail": "JPG"}
+        if fmt in (0x02, 0x03) and payload[:4] in (b"II*\x00", b"MM\x00*"):
+            return {"fmt": fmt, "name": name, "status": "OK", "detail": "CCITT"}
+        if fmt == 0x00:
+            return {"fmt": fmt, "name": name, "status": "OK", "detail": "明文"}
+        return {"fmt": fmt, "name": name, "status": "FAIL",
+                "detail": f"解密后非已知图像 ({payload[:4].hex()})"}
+    except Exception as e:
+        return {"fmt": fmt, "name": name, "status": "FAIL", "detail": str(e)[:80]}
+
+
+def _iter_pdg_in_archive(path: str, sample: bool = False):
+    """遍历压缩包内的 .pdg (zip/rar/7z); sample=True 时只抽样:
+    排序在 000003.pdg 之前的前置页 (封面/目录/前言等) + 3 页正文"""
+    lower = path.lower()
+    if lower.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(path) as zf:
+                names = [n for n in zf.namelist()
+                         if (n.lower().endswith(".pdg") or n.lower().endswith(".djvu"))
+                         and not n.endswith("/")]
+                if sample:
+                    picked = _sample_pdg_names(names)
+                    yield from ((n, zf.read(n)) for n in picked)
+                else:
+                    for n in names:
+                        yield n, zf.read(n)
+        except Exception as e:
+            print(f"  [WARN] 无法打开 {path}: {e}")
+    elif lower.endswith((".rar", ".7z")):
+        import shutil
+        tool = "7z" if shutil.which("7z") else ("unrar" if shutil.which("unrar") else None)
+        if not tool:
+            print(f"  [WARN] {path}: 需要 7z/unrar 工具")
+            return
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run([tool, "x", "-y", f"-o{td}", path],
+                               capture_output=True, timeout=300)
+            if r.returncode != 0:
+                print(f"  [WARN] 解压 {path} 失败: {r.stderr.decode(errors='ignore')[:100]}")
+                return
+            all_pdgs = []
+            for root, _, files in os.walk(td):
+                for f in files:
+                    if f.lower().endswith(".pdg") or f.lower().endswith(".djvu"):
+                        fp = os.path.join(root, f)
+                        all_pdgs.append(fp)
+            if sample:
+                picked = _sample_pdg_names(all_pdgs)
+            else:
+                picked = all_pdgs
+            for fp in picked:
+                yield fp, open(fp, "rb").read()
+    else:
+        yield path, open(path, "rb").read()
+
+
+def _sample_pdg_names(names: list) -> list:
+    """抽样: 排序在 000003.pdg 之前的前置页 + 3 页正文 (供逆向收集样本)"""
+    entries = []
+    for n in names:
+        if isinstance(n, str) and (n.lower().endswith(".pdg") or n.lower().endswith(".djvu")):
+            key = PdgPage._compute_sort_key(n)
+            entries.append((key, n))
+    entries.sort(key=lambda t: (t[0][0], t[0][1], t[0][2].lower()))
+    ref_key = PdgPage._compute_sort_key("000003.pdg")
+    picked, body = [], 0
+    for key, n in entries:
+        if key < ref_key:
+            picked.append(n)               # 前置页 (cov/bok/leg/fow/toc/! 等)
+        elif key[0] == 6 and body < 3:      # 正文页取前 3 页
+            picked.append(n)
+            body += 1
+    return picked
+
+
+def _scan_one(path: str, _cnt):
+    global total, ok, fail, skip, failures
+    lower = path.lower()
+    try:
+        if os.path.isdir(path):
+            for root, dirs, files in os.walk(path):
+                for f in sorted(files):
+                    _scan_one(os.path.join(root, f), _cnt)
+            return
+        if lower.endswith(".pdg"):
+            raw = open(path, "rb").read()
+            r = classify_pdg(raw)
+            tag = {"OK": "[OK]", "FAIL": "[FAIL]", "SKIP": "[SKIP]"}[r["status"]]
+            print(f"{tag} {os.path.basename(path):<24} {r['name']:<14} {r['detail']}")
+            total += 1
+            if r["status"] == "OK":
+                ok += 1
+            elif r["status"] == "FAIL":
+                fail += 1
+                failures.append((path, r["name"], r["detail"]))
+            else:
+                skip += 1
+        elif lower.endswith(".djvu"):
+            raw = open(path, "rb").read()
+            r = classify_pdg(raw)
+            tag = {"OK": "[OK]", "FAIL": "[FAIL]", "SKIP": "[SKIP]"}[r["status"]]
+            print(f"{tag} {os.path.basename(path):<24} {r['name']:<14} {r['detail']}")
+            total += 1
+            ok += 1
+        elif lower.endswith((".zip", ".rar", ".7z")):
+            print(f"---- 压缩包 {os.path.basename(path)} (抽样: 前置页 + 3 页正文) ----")
+            for name, data in _iter_pdg_in_archive(path, sample=True):
+                r = classify_pdg(data)
+                tag = {"OK": "[OK]", "FAIL": "[FAIL]", "SKIP": "[SKIP]"}[r["status"]]
+                disp = name if isinstance(name, str) else os.path.basename(str(name))
+                print(f"{tag} {disp:<40} {r['name']:<14} {r['detail']}")
+                total += 1
+                if r["status"] == "OK":
+                    ok += 1
+                elif r["status"] == "FAIL":
+                    fail += 1
+                    failures.append((f"{os.path.basename(path)}!{disp}", r["name"], r["detail"]))
+                else:
+                    skip += 1
+    except Exception as e:
+        print(f"[ERR] {path}: {e}")
+
+
+def run_scan(paths: list, recursive: bool):
+    global total, ok, fail, skip, failures
+    total = ok = fail = skip = 0
+    failures = []
+    for pat in paths:
+        for p in glob.glob(pat):
+            _scan_one(p, None)
+    print("-" * 60)
+    print(f"汇总: 共 {total} 个 PDG | 可解 {ok} | 需逆向 {fail} | 跳过 {skip}")
+    if failures:
+        print("\n需逆向清单 (请提供这些文件用于继续逆向):")
+        for p, name, detail in failures:
+            print(f"  {p}  [{name}] {detail}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PDG to PDF 转换工具 (超星 PDG 格式)",
@@ -1921,8 +2368,13 @@ def main():
     parser.add_argument("--pwd-file", help="密码字典文件路径（每行一个密码，优先于内置密码库）")
     parser.add_argument("--no-fit-width", action="store_true", help="禁用统一页宽对齐，严格按各页原生像素/DPI 输出")
     parser.add_argument("--no-prompt", action="store_true", help="密码未命中时禁止交互式询问密码，直接跳过并记录失败")
+    parser.add_argument("--scan", action="store_true", help="格式侦察模式: 扫描所有文件/目录/压缩包内的 PDG, 报告格式与可解性 (找出需要继续逆向的文件)")
 
     args = parser.parse_args()
+
+    if args.scan:
+        run_scan(args.inputs, recursive=args.recursive)
+        return
 
     targets = scan_book_targets(args.inputs, recursive=args.recursive, batch_mode=args.batch)
     if not targets:
